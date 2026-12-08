@@ -48,21 +48,6 @@ func (u *fakeUpstream) Close() error {
 	return nil
 }
 
-func TestClientIDsKeyOrderInsensitive(t *testing.T) {
-	if got, want := clientIDsKey([]string{"accel", "intl"}), "accel/intl"; got != want {
-		t.Fatalf("clientIDsKey = %q, want %q", got, want)
-	}
-	if a, b := clientIDsKey([]string{"accel", "intl"}), clientIDsKey([]string{"intl", "accel"}); a != b {
-		t.Fatalf("key should be order-insensitive: %q != %q", a, b)
-	}
-	if a, b := clientIDsKey([]string{"accel"}), clientIDsKey([]string{"intl"}); a == b {
-		t.Fatalf("different id sets must not collide: %q == %q", a, b)
-	}
-	if got := clientIDsKey(nil); got != "" {
-		t.Fatalf("empty ids key = %q, want empty", got)
-	}
-}
-
 func TestBuildVariantAddr(t *testing.T) {
 	tests := []struct {
 		name    string

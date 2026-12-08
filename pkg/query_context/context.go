@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,25 +97,6 @@ func (m *RequestMeta) GetServerName() string {
 	return m.serverName
 }
 
-// SetClientID sets a single client ID. It is kept for backward compatibility
-// and is equivalent to SetClientIDs([]string{clientID}).
-func (m *RequestMeta) SetClientID(clientID string) {
-	if clientID == "" {
-		m.clientIDs = nil
-		return
-	}
-	m.clientIDs = []string{clientID}
-}
-
-// GetClientID returns the first client ID, or "" if there is none.
-// It is kept for backward compatibility. Use GetClientIDs for all IDs.
-func (m *RequestMeta) GetClientID() string {
-	if len(m.clientIDs) == 0 {
-		return ""
-	}
-	return m.clientIDs[0]
-}
-
 // SetClientIDs sets all client IDs extracted from the URL path.
 func (m *RequestMeta) SetClientIDs(clientIDs []string) {
 	m.clientIDs = clientIDs
@@ -122,6 +105,18 @@ func (m *RequestMeta) SetClientIDs(clientIDs []string) {
 // GetClientIDs returns all client IDs extracted from the URL path.
 func (m *RequestMeta) GetClientIDs() []string {
 	return m.clientIDs
+}
+
+// ClientIDsKey returns an order-insensitive key for a set of client IDs,
+// suitable as a cache key. The empty set maps to "".
+func ClientIDsKey(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	sorted := make([]string, len(ids))
+	copy(sorted, ids)
+	sort.Strings(sorted)
+	return strings.Join(sorted, "/")
 }
 
 // Context is a query context that pass through plugins

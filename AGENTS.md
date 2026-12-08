@@ -25,17 +25,6 @@
 - **MAC 地址匹配**: 新增 `plugin/matcher/mac_matcher/` 独立匹配器插件（`type: mac_matcher`），从 EDNS0 option code 65001 中提取 dnsmasq (OpenWrt) 附加的客户端 MAC 地址并匹配。核心逻辑位于 `pkg/matcher/macaddr/`（匹配器 + `ExtractFromMsg()` 提取函数）。
 - **Docker 构建**: 已恢复（`Dockerfile` + `build-image.yml`）
 
-### 减少上游合并冲突的设计原则
-
-fork 专属代码应集中在新文件或新包中，避免修改上游已有文件。涉及上游文件的改动应在验证可行后尽量还原：
-
-| 上游文件 | 改动方式 |
-|----------|----------|
-| `pkg/dnsutils/`, `pkg/matcher/msg_matcher/` 等 | 不修改，提取逻辑到 `pkg/matcher/macaddr/` 自有包中 |
-| `plugin/matcher/query_matcher/` | 不修改，拆分出独立 `mac_matcher` 插件 |
-| `plugin/enabled_plugin.go` | 仅添加 blank import（一目了然的单行） |
-| `plugin/executable/ecs/ecs.go` | 仅两处调用（非公网 ECS 清洗），逻辑在 fork 自有的 `scrub.go` |
-
 ## 合并上游更改
 
 `upstream` 指向 `github.com/pmkol/mosdns-x`。

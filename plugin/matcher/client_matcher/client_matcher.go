@@ -23,7 +23,6 @@ import (
 	"context"
 
 	"github.com/pmkol/mosdns-x/coremain"
-	"github.com/pmkol/mosdns-x/pkg/matcher/elem"
 	"github.com/pmkol/mosdns-x/pkg/query_context"
 )
 
@@ -45,10 +44,7 @@ type Args struct {
 type clientMatcher struct {
 	*coremain.BP
 
-	matcher *elem.StrMatcher
-	// StrMatcher is an opaque set with no way to enumerate its elements,
-	// so keep the configured ids separately for the match_all check.
-	wantIDs  []string
+	want     map[string]struct{}
 	matchAll bool
 }
 
@@ -58,22 +54,19 @@ func (m *clientMatcher) Match(_ context.Context, qCtx *query_context.Context) (m
 		return false, nil
 	}
 	if m.matchAll {
-		for _, want := range m.wantIDs {
-			found := false
-			for _, got := range ids {
-				if want == got {
-					found = true
-					break
-				}
-			}
-			if !found {
+		got := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			got[id] = struct{}{}
+		}
+		for want := range m.want {
+			if _, ok := got[want]; !ok {
 				return false, nil
 			}
 		}
 		return true, nil
 	}
 	for _, id := range ids {
-		if m.matcher.Match(id) {
+		if _, ok := m.want[id]; ok {
 			return true, nil
 		}
 	}
@@ -85,10 +78,13 @@ func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
 }
 
 func newClientMatcher(bp *coremain.BP, args *Args) (*clientMatcher, error) {
+	want := make(map[string]struct{}, len(args.ClientID))
+	for _, id := range args.ClientID {
+		want[id] = struct{}{}
+	}
 	return &clientMatcher{
 		BP:       bp,
-		matcher:  elem.NewStrMatcher(args.ClientID),
-		wantIDs:  args.ClientID,
+		want:     want,
 		matchAll: args.MatchAll,
 	}, nil
 }

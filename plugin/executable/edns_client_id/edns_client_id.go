@@ -77,7 +77,9 @@ type Args struct {
 
 type ednsClientID struct {
 	*coremain.BP
-	mode       string
+	// apply dispatches the configured mode; the mode switch happens once, in
+	// newEdnsClientID.
+	apply      func(qCtx *query_context.Context, q *dns.Msg)
 	optionCode uint16
 }
 
@@ -86,38 +88,29 @@ func Init(bp *coremain.BP, args interface{}) (p coremain.Plugin, err error) {
 }
 
 func newEdnsClientID(bp *coremain.BP, args *Args) (*ednsClientID, error) {
-	switch args.Mode {
-	case ModeRead, ModeWrite, ModeStrip:
-	default:
-		return nil, fmt.Errorf("edns_client_id: invalid mode %q, must be one of: read, write, strip", args.Mode)
-	}
-
 	code := args.OptionCode
 	if code == 0 {
 		code = defaultOptionCode
 	}
 
-	return &ednsClientID{
-		BP:         bp,
-		mode:       args.Mode,
-		optionCode: code,
-	}, nil
+	p := &ednsClientID{BP: bp, optionCode: code}
+	switch args.Mode {
+	case ModeRead:
+		p.apply = p.read
+	case ModeWrite:
+		p.apply = p.write
+	case ModeStrip:
+		p.apply = func(qCtx *query_context.Context, q *dns.Msg) { stripOption(q, p.optionCode) }
+	default:
+		return nil, fmt.Errorf("edns_client_id: invalid mode %q, must be one of: read, write, strip", args.Mode)
+	}
+	return p, nil
 }
 
 // Exec never blocks the query. It applies the configured mode to the query msg
 // and always passes the context to the next node.
 func (p *ednsClientID) Exec(ctx context.Context, qCtx *query_context.Context, next executable_seq.ExecutableChainNode) error {
-	q := qCtx.Q()
-
-	switch p.mode {
-	case ModeRead:
-		p.read(qCtx, q)
-	case ModeWrite:
-		p.write(qCtx, q)
-	case ModeStrip:
-		stripOption(q, p.optionCode)
-	}
-
+	p.apply(qCtx, qCtx.Q())
 	return executable_seq.ExecChainNode(ctx, qCtx, next)
 }
 

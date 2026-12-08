@@ -22,10 +22,11 @@ package adg_forward
 import (
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
 
 	dnsproxy_upstream "github.com/AdguardTeam/dnsproxy/upstream"
+
+	"github.com/pmkol/mosdns-x/pkg/query_context"
 )
 
 // defaultPassthroughCacheSize is used when client_id_passthrough is enabled
@@ -38,19 +39,6 @@ func closeUpstreamGroup(ups []dnsproxy_upstream.Upstream) {
 	for _, u := range ups {
 		u.Close()
 	}
-}
-
-// clientIDsKey returns an order-insensitive cache key for a set of client IDs.
-// ["accel", "intl"] and ["intl", "accel"] both map to "accel/intl" so that a
-// single variant upstream group is reused regardless of the incoming order.
-func clientIDsKey(ids []string) string {
-	if len(ids) == 0 {
-		return ""
-	}
-	sorted := make([]string, len(ids))
-	copy(sorted, ids)
-	sort.Strings(sorted)
-	return strings.Join(sorted, "/")
 }
 
 // buildVariantAddr appends each client ID as a single escaped path segment to
@@ -96,7 +84,7 @@ func (f *adgForward) upstreamsForIDs(ids []string) ([]dnsproxy_upstream.Upstream
 		return f.rawUpstreams, nil
 	}
 
-	key := clientIDsKey(ids)
+	key := query_context.ClientIDsKey(ids)
 	if ups, ok := f.passthroughCache.Get(key); ok {
 		return ups, nil
 	}

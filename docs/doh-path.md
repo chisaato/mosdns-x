@@ -170,11 +170,10 @@ plugins:
 
 ## 实现原理
 
-- `pkg/query_context/context.go` — `RequestMeta` 新增 `clientIDs []string` 字段，提供 `SetClientIDs` / `GetClientIDs`（保留 `GetClientID` 返回第一个 ID，向后兼容）
+- `pkg/query_context/context.go` — `RequestMeta` 新增 `clientIDs []string` 字段，提供 `SetClientIDs` / `GetClientIDs`，以及 `ClientIDsKey`（集合的无序缓存键）
 - `pkg/server/http_handler/handler.go` — `ServeHTTP()` 中 URL path 前缀匹配后，将路径后缀按 `/` 拆分为多个 `clientID`（优先使用 `RawPath` 分割再逐段解码，避免 `%2F` 被误拆）
-- `pkg/matcher/elem/str.go` — 通用字符串匹配器
 - `plugin/matcher/client_matcher/` — `client_matcher` 插件，匹配 `qCtx.ReqMeta().GetClientIDs()`，支持 `match_all` 选项
-- `plugin/executable/adg_cache/` — 缓存键使用完整 ID 列表（`/` 连接），避免不同 ID 组合串缓存
+- `plugin/executable/adg_cache/` 与 `plugin/executable/adg_forward/` — 缓存键统一走 `query_context.ClientIDsKey`（排序后 `/` 连接），避免不同 ID 顺序或组合串缓存
 
 ## 跨节点转发：client_id 透传
 

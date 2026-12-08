@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -18,6 +19,39 @@ import (
 )
 
 const DefaultRuleBufSize = 1024
+
+// downloadConcurrency 限制并发下载数：列表很多时也不要把启动刷新打成连接风暴。
+const downloadConcurrency = 4
+
+// downloadTimeout 是单个列表单次下载的超时。
+const downloadTimeout = 30 * time.Second
+
+// listEnabled reports whether a filter list entry is enabled.
+// A missing `enabled` means enabled.
+func listEnabled(lc FilterListConfig) bool {
+	return lc.Enabled == nil || *lc.Enabled
+}
+
+// anyListDisabled reports whether any entry is explicitly disabled.
+func anyListDisabled(lists []FilterListConfig) bool {
+	for _, lc := range lists {
+		if !listEnabled(lc) {
+			return true
+		}
+	}
+	return false
+}
+
+// enabledLists returns the enabled entries.
+func enabledLists(lists []FilterListConfig) []FilterListConfig {
+	out := make([]FilterListConfig, 0, len(lists))
+	for _, lc := range lists {
+		if listEnabled(lc) {
+			out = append(out, lc)
+		}
+	}
+	return out
+}
 
 // DedupRules deduplicates actual filtering rules across multiple byte sources.
 // Comments (!, #) and empty lines are stripped.
@@ -66,84 +100,157 @@ func extractDomains(rules []byte) []string {
 	return domains
 }
 
-// loadOrRebuildDomains returns domain list bytes (one domain per line) from
-// cache or by downloading local files / remote URLs.
-func (f *adgFilter) loadOrRebuildDomains(
-	lists []FilterListConfig,
-	cacheBaseName string,
-) ([]byte, error) {
-	// Try cache first.
-	if f.args.CacheDir != "" {
-		if data, err := f.loadDomainCache(cacheBaseName); err == nil {
-			f.L().Info("domain cache loaded",
+// loadCachedDomains returns whatever is already on disk, ignoring cache expiry,
+// and never touches the network. It lets a restart serve (possibly stale)
+// filtering immediately instead of waiting for downloads.
+// The aggregate cache wins; otherwise the per-list caches are merged.
+func (f *adgFilter) loadCachedDomains(lists []FilterListConfig, cacheBaseName string) []byte {
+	if f.args.CacheDir == "" {
+		return nil
+	}
+
+	// 聚合缓存不记录来源列表：有列表被禁用时改走逐列表缓存合并，
+	// 让 enabled:false 在热身阶段也生效。
+	if !anyListDisabled(lists) {
+		aggPath := filepath.Join(f.args.CacheDir, cacheBaseName)
+		if data, err := os.ReadFile(aggPath); err == nil && len(data) > 0 {
+			f.L().Info("domain cache loaded (expiry ignored)",
 				zap.String("file", cacheBaseName),
 				zap.Int("bytes", len(data)),
 			)
-			return data, nil
+			return data
 		}
 	}
 
-	sources := make([][]byte, 0, 1+len(lists))
-	for _, uc := range lists {
-		var data []byte
-		var err error
-		if uc.URL == "" {
-			f.L().Warn("filter list entry has no url, skipping", zap.Int("id", uc.ID))
+	sources := f.readListCaches(lists)
+	if len(sources) == 0 {
+		return nil
+	}
+	f.L().Info("per-list caches merged (expiry ignored)", zap.Int("lists", len(sources)))
+	return f.buildDomainData(sources, cacheBaseName)
+}
+
+// readListCaches returns raw cached list bodies for enabled entries, ignoring expiry.
+func (f *adgFilter) readListCaches(lists []FilterListConfig) [][]byte {
+	sources := make([][]byte, 0, len(lists))
+	for _, lc := range lists {
+		if !listEnabled(lc) {
 			continue
 		}
-		if strings.HasPrefix(uc.URL, "file://") {
-			path := strings.TrimPrefix(uc.URL, "file://")
-			data, err = os.ReadFile(path)
-			if err != nil {
-				f.L().Warn("failed to read local filter file, skipping",
-					zap.Int("id", uc.ID),
-					zap.String("path", path),
-					zap.Error(err),
-				)
-				continue
-			}
-			f.L().Info("local filter file loaded",
-				zap.Int("id", uc.ID),
-				zap.String("path", path),
-				zap.Int("bytes", len(data)),
-			)
-		} else {
-			data, err = f.downloadURL(uc.URL, uc.ID)
-			if err != nil {
-				f.L().Warn("failed to download filter list, skipping",
-					zap.Int("id", uc.ID),
-					zap.String("url", uc.URL),
-					zap.String("name", uc.Name),
-					zap.Error(err),
-				)
-				continue
-			}
-			f.L().Info("filter list loaded",
-				zap.Int("id", uc.ID),
-				zap.Int("bytes", len(data)),
-			)
+		path := f.cachePath(lc.ID)
+		if path == "" {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) == 0 {
+			continue
 		}
 		sources = append(sources, data)
 	}
+	return sources
+}
 
-	if len(sources) == 0 {
-		return nil, fmt.Errorf("no sources available for %s", cacheBaseName)
-	}
-
+// buildDomainData dedups rules, extracts domains and refreshes the aggregate
+// cache. It returns nil when no domain survived, so callers never replace a
+// working matcher with an empty one.
+func (f *adgFilter) buildDomainData(sources [][]byte, cacheBaseName string) []byte {
 	deduped := DedupRules(sources...)
 	domains := extractDomains(deduped)
-	f.L().Info("domain extraction done",
-		zap.Int("rule_count", len(domains)),
-	)
+	f.L().Info("domain extraction done", zap.Int("rule_count", len(domains)))
+	if len(domains) == 0 {
+		return nil
+	}
 
 	data := []byte(strings.Join(domains, "\n"))
-
 	if f.args.CacheDir != "" {
 		if err := f.cacheDomainList(cacheBaseName, data); err != nil {
 			f.L().Warn("failed to cache domain list", zap.Error(err))
 		}
 	}
+	return data
+}
 
+// refreshDomains loads every enabled list concurrently (bounded by
+// downloadConcurrency), falling back to any cached copy per list. A deadline
+// on ctx bounds the whole batch: when it fires, pending requests are cancelled
+// and the lists that already resolved are used.
+func (f *adgFilter) refreshDomains(
+	ctx context.Context,
+	lists []FilterListConfig,
+	cacheBaseName string,
+) ([]byte, error) {
+	active := enabledLists(lists)
+	if len(active) == 0 {
+		return nil, fmt.Errorf("no enabled lists for %s", cacheBaseName)
+	}
+
+	results := make([][]byte, len(active))
+	sem := make(chan struct{}, downloadConcurrency)
+	var wg sync.WaitGroup
+	for i, lc := range active {
+		wg.Add(1)
+		go func(i int, lc FilterListConfig) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			data, err := f.loadList(ctx, lc)
+			if err != nil {
+				f.L().Warn("failed to load filter list, skipping",
+					zap.Int("id", lc.ID),
+					zap.String("url", lc.URL),
+					zap.String("name", lc.Name),
+					zap.Error(err),
+				)
+				return
+			}
+			results[i] = data
+		}(i, lc)
+	}
+	wg.Wait()
+
+	sources := make([][]byte, 0, len(results))
+	for _, data := range results {
+		if len(data) > 0 {
+			sources = append(sources, data)
+		}
+	}
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("no sources available for %s", cacheBaseName)
+	}
+	if len(sources) < len(active) {
+		f.L().Warn("filter lists partially available",
+			zap.String("cache", cacheBaseName),
+			zap.Int("ok", len(sources)),
+			zap.Int("total", len(active)),
+		)
+	}
+	return f.buildDomainData(sources, cacheBaseName), nil
+}
+
+// loadList loads one filter list from a local file or a remote URL.
+func (f *adgFilter) loadList(ctx context.Context, lc FilterListConfig) ([]byte, error) {
+	if lc.URL == "" {
+		return nil, fmt.Errorf("filter list entry has no url")
+	}
+	if strings.HasPrefix(lc.URL, "file://") {
+		path := strings.TrimPrefix(lc.URL, "file://")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return f.tryCache(f.cachePath(lc.ID), fmt.Errorf("read %s: %w", path, err))
+		}
+		f.L().Info("local filter file loaded",
+			zap.Int("id", lc.ID),
+			zap.String("path", path),
+			zap.Int("bytes", len(data)),
+		)
+		return data, nil
+	}
+	data, err := f.downloadURL(ctx, lc.URL, lc.ID)
+	if err != nil {
+		return nil, err
+	}
+	f.L().Info("filter list loaded", zap.Int("id", lc.ID), zap.Int("bytes", len(data)))
 	return data, nil
 }
 
@@ -166,14 +273,6 @@ func (f *adgFilter) cacheDomainList(baseName string, data []byte) error {
 	}
 	path := filepath.Join(f.args.CacheDir, baseName)
 	return os.WriteFile(path, data, 0644)
-}
-
-func (f *adgFilter) loadDomainCache(baseName string) ([]byte, error) {
-	path := filepath.Join(f.args.CacheDir, baseName)
-	if !f.isCacheValid(path) {
-		return nil, fmt.Errorf("cache expired or missing: %s", baseName)
-	}
-	return os.ReadFile(path)
 }
 
 // ── rule parsing ──────────────────────────────────────────────────
@@ -222,7 +321,7 @@ func extractDomainFromRule(line string) (string, bool) {
 
 // ── download helpers ─────────────────────────────────────────────
 
-func (f *adgFilter) downloadURL(rawURL string, id int) ([]byte, error) {
+func (f *adgFilter) downloadURL(ctx context.Context, rawURL string, id int) ([]byte, error) {
 	path := f.cachePath(id)
 	if path != "" && f.isCacheValid(path) {
 		data, err := f.readCacheFile(path)
@@ -234,13 +333,13 @@ func (f *adgFilter) downloadURL(rawURL string, id int) ([]byte, error) {
 			return data, nil
 		}
 	}
-	return f.downloadAndCache(rawURL, path, id)
+	return f.downloadAndCache(ctx, rawURL, path, id)
 }
 
-func (f *adgFilter) downloadAndCache(rawURL, path string, id int) ([]byte, error) {
+func (f *adgFilter) downloadAndCache(ctx context.Context, rawURL, path string, id int) ([]byte, error) {
 	f.L().Info("downloading filter list", zap.Int("id", id), zap.String("url", rawURL))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -248,7 +347,7 @@ func (f *adgFilter) downloadAndCache(rawURL, path string, id int) ([]byte, error
 		return f.tryCache(path, fmt.Errorf("create request: %w", err))
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: downloadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return f.tryCache(path, fmt.Errorf("download: %w", err))
@@ -272,6 +371,8 @@ func (f *adgFilter) downloadAndCache(rawURL, path string, id int) ([]byte, error
 	return data, nil
 }
 
+// tryCache returns the cached copy of a list when a download fails, whatever
+// its age: a stale blocklist beats no blocklist.
 func (f *adgFilter) tryCache(path string, origErr error) ([]byte, error) {
 	if path == "" {
 		return nil, origErr
@@ -280,7 +381,7 @@ func (f *adgFilter) tryCache(path string, origErr error) ([]byte, error) {
 	if err != nil {
 		return nil, origErr
 	}
-	f.L().Info("using cached filter list (download failed)",
+	f.L().Info("using cached filter list (source unavailable)",
 		zap.String("file", filepath.Base(path)),
 	)
 	return data, nil

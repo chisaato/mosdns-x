@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -50,6 +51,11 @@ type Args struct {
 	BlockingIPv6   string `yaml:"blocking_ipv6"`
 	UpdateInterval int    `yaml:"update_interval"`
 	CacheDir       string `yaml:"cache_dir"`
+
+	// StartupTimeout 是首次下载过滤列表的总超时（秒）。启动时先用本地缓存
+	// （忽略过期）热身，缓存为空则先不过滤；后台下载完成或超时后热重载启用
+	// 拦截。默认 60；0 也表示默认值；负数表示不设总超时，只受单条超时约束。
+	StartupTimeout int `yaml:"startup_timeout"`
 }
 
 type adgFilter struct {
@@ -103,6 +109,12 @@ func Init(bp *coremain.BP, args interface{}) (coremain.Plugin, error) {
 	if a.UpdateInterval <= 0 {
 		a.UpdateInterval = 86400
 	}
+	if a.StartupTimeout == 0 {
+		a.StartupTimeout = 60
+	}
+	if a.StartupTimeout < 0 {
+		a.StartupTimeout = 0
+	}
 
 	ipv4, err := netip.ParseAddr(a.BlockingIPv4)
 	if err != nil {
@@ -126,39 +138,17 @@ func Init(bp *coremain.BP, args interface{}) (coremain.Plugin, error) {
 		blockingIPv6: ipv6,
 	}
 
-	// ── Block MatcherGroup ──────────────────────────────────────
-	blockMG := &domain.MatcherGroup[struct{}]{}
-
-	if len(a.BlockLists) > 0 {
-		f.blockListsDM = domain.NewDynamicMatcher[struct{}](domainTextParser)
-		if data, dErr := f.loadOrRebuildDomains(a.BlockLists, "adg_filter_block.domains"); dErr == nil {
-			if uErr := f.blockListsDM.Update(data); uErr != nil {
-				f.L().Warn("failed to load block domains", zap.Error(uErr))
-			}
-		}
-		blockMG.Append(f.blockListsDM)
-	}
-
-	if len(a.BlockProvider) > 0 {
-		var err error
-		f.blockProvMG, err = domain.BatchLoadDomainProvider(a.BlockProvider, bp.M().GetDataManager())
-		if err != nil {
-			return nil, fmt.Errorf("block_provider: %w", err)
-		}
-		blockMG.Append(f.blockProvMG)
-		f.L().Info("block provider loaded", zap.Int("providers", len(a.BlockProvider)))
-	}
-
-	if blockMG.Len() > 0 {
-		f.blockMG = blockMG
-	}
-
 	// ── Allow MatcherGroup ─────────────────────────────────────
+	// 先构造 allow：block 的热身加载要等它就绪，避免重启首屏误杀。
 	allowMG := &domain.MatcherGroup[struct{}]{}
 
 	if len(a.AllowLists) > 0 {
 		f.allowListsDM = domain.NewDynamicMatcher[struct{}](domainTextParser)
-		if data, dErr := f.loadOrRebuildDomains(a.AllowLists, "adg_filter_allow.domains"); dErr == nil {
+		// 先注入空 matcher：空载时直接放行，也避免 DynamicMatcher 解引用 nil。
+		if uErr := f.allowListsDM.Update(nil); uErr != nil {
+			f.L().Warn("failed to init empty allow matcher", zap.Error(uErr))
+		}
+		if data := f.loadCachedDomains(a.AllowLists, "adg_filter_allow.domains"); len(data) > 0 {
 			if uErr := f.allowListsDM.Update(data); uErr != nil {
 				f.L().Warn("failed to load allow domains", zap.Error(uErr))
 			}
@@ -176,9 +166,46 @@ func Init(bp *coremain.BP, args interface{}) (coremain.Plugin, error) {
 		f.L().Info("allow provider loaded", zap.Int("providers", len(a.AllowProvider)))
 	}
 
-	if allowMG.Len() > 0 {
-		f.allowMG = allowMG
+	// 始终赋值：DM 稍后会被后台热更新，不能以初始 Len()==0 决定是否接管。
+	f.allowMG = allowMG
+
+	// ── Block MatcherGroup ──────────────────────────────────────
+	// 启动阶段绝不联网：先从本地缓存（忽略过期）热身，空载就先不过滤，
+	// 下载与热重载全部交给 runBackground，服务器因此能立即监听。
+	blockMG := &domain.MatcherGroup[struct{}]{}
+
+	if len(a.BlockLists) > 0 {
+		f.blockListsDM = domain.NewDynamicMatcher[struct{}](domainTextParser)
+		// 先注入空 matcher：空载时直接放行，也避免 DynamicMatcher 解引用 nil。
+		if uErr := f.blockListsDM.Update(nil); uErr != nil {
+			f.L().Warn("failed to init empty block matcher", zap.Error(uErr))
+		}
+		// allow 列表配置了却还没有任何热身数据时，先不套用 block 缓存，
+		// 等后台刷新把 allow 就绪后再一起启用。
+		if f.allowListsDM == nil || f.allowListsDM.Len() > 0 {
+			if data := f.loadCachedDomains(a.BlockLists, "adg_filter_block.domains"); len(data) > 0 {
+				if uErr := f.blockListsDM.Update(data); uErr != nil {
+					f.L().Warn("failed to load block domains", zap.Error(uErr))
+				}
+			}
+		} else {
+			f.L().Info("allow lists are not warmed up yet, deferring block cache until background update")
+		}
+		blockMG.Append(f.blockListsDM)
 	}
+
+	if len(a.BlockProvider) > 0 {
+		var err error
+		f.blockProvMG, err = domain.BatchLoadDomainProvider(a.BlockProvider, bp.M().GetDataManager())
+		if err != nil {
+			return nil, fmt.Errorf("block_provider: %w", err)
+		}
+		blockMG.Append(f.blockProvMG)
+		f.L().Info("block provider loaded", zap.Int("providers", len(a.BlockProvider)))
+	}
+
+	// 始终赋值：DM 稍后会被后台热更新，不能以初始 Len()==0 决定是否接管。
+	f.blockMG = blockMG
 
 	if len(a.BlockLists) > 0 || len(a.AllowLists) > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -293,7 +320,8 @@ func (f *adgFilter) runBackground(ctx context.Context) {
 	defer close(f.done)
 
 	f.L().Info("adg_filter: starting background filter update")
-	f.updateMatchers()
+	// 首轮带 startup_timeout：冷启动先空载服务，下载完成或超时后再启用拦截。
+	f.updateMatchers(ctx, time.Duration(f.args.StartupTimeout)*time.Second)
 
 	ticker := time.NewTicker(time.Duration(f.args.UpdateInterval) * time.Second)
 	defer ticker.Stop()
@@ -303,33 +331,62 @@ func (f *adgFilter) runBackground(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			f.updateMatchers()
+			// 常规刷新不设总超时，只受单列表超时与并发上限约束。
+			f.updateMatchers(ctx, 0)
 		}
 	}
 }
 
-func (f *adgFilter) updateMatchers() {
-	if f.blockListsDM != nil {
-		if data, err := f.loadOrRebuildDomains(f.args.BlockLists, "adg_filter_block.domains"); err == nil {
-			if uErr := f.blockListsDM.Update(data); uErr != nil {
-				f.L().Warn("block lists update failed", zap.Error(uErr))
-			} else {
-				f.L().Info("block lists updated")
-			}
-		} else {
-			f.L().Warn("block lists rebuild failed", zap.Error(err))
-		}
+// updateMatchers 刷新 allow/block matcher。两组列表并发下载并共享同一个
+// 总超时；全部返回后先应用 allow 再应用 block，拦截首次生效时白名单永远
+// 不会比黑名单旧，避免误杀。
+func (f *adgFilter) updateMatchers(ctx context.Context, deadline time.Duration) {
+	if deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, deadline)
+		defer cancel()
 	}
 
+	var (
+		wg                   sync.WaitGroup
+		allowData, blockData []byte
+		allowErr, blockErr   error
+	)
 	if f.allowListsDM != nil {
-		if data, err := f.loadOrRebuildDomains(f.args.AllowLists, "adg_filter_allow.domains"); err == nil {
-			if uErr := f.allowListsDM.Update(data); uErr != nil {
-				f.L().Warn("allow lists update failed", zap.Error(uErr))
-			} else {
-				f.L().Info("allow lists updated")
-			}
-		} else {
-			f.L().Warn("allow lists rebuild failed", zap.Error(err))
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			allowData, allowErr = f.refreshDomains(ctx, f.args.AllowLists, "adg_filter_allow.domains")
+		}()
 	}
+	if f.blockListsDM != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			blockData, blockErr = f.refreshDomains(ctx, f.args.BlockLists, "adg_filter_block.domains")
+		}()
+	}
+	wg.Wait()
+
+	if f.allowListsDM != nil {
+		f.applyOne(f.allowListsDM, allowData, allowErr, "allow")
+	}
+	if f.blockListsDM != nil {
+		f.applyOne(f.blockListsDM, blockData, blockErr, "block")
+	}
+}
+
+func (f *adgFilter) applyOne(dm *domain.DynamicMatcher[struct{}], data []byte, err error, label string) {
+	if err != nil {
+		f.L().Warn(label+" lists rebuild failed", zap.Error(err))
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	if uErr := dm.Update(data); uErr != nil {
+		f.L().Warn(label+" lists update failed", zap.Error(uErr))
+		return
+	}
+	f.L().Info(label + " lists updated")
 }

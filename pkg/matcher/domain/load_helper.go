@@ -207,6 +207,9 @@ func (d *DynamicMatcher[T]) Match(s string) (v T, ok bool) {
 	d.l.RLock()
 	m := d.m
 	d.l.RUnlock()
+	if m == nil {
+		return v, false
+	}
 	return m.Match(s)
 }
 
@@ -214,6 +217,9 @@ func (d *DynamicMatcher[T]) Len() int {
 	d.l.RLock()
 	m := d.m
 	d.l.RUnlock()
+	if m == nil {
+		return 0
+	}
 	return m.Len()
 }
 

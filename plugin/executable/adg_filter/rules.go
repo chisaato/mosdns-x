@@ -104,9 +104,11 @@ func extractDomains(rules []byte) []string {
 // and never touches the network. It lets a restart serve (possibly stale)
 // filtering immediately instead of waiting for downloads.
 // The aggregate cache wins; otherwise the per-list caches are merged.
-func (f *adgFilter) loadCachedDomains(lists []FilterListConfig, cacheBaseName string) []byte {
+// The bool reports whether any cache source existed: an empty result with
+// cached == true means the source parsed to nothing, not that nothing was read.
+func (f *adgFilter) loadCachedDomains(lists []FilterListConfig, cacheBaseName string) ([]byte, bool) {
 	if f.args.CacheDir == "" {
-		return nil
+		return nil, false
 	}
 
 	// 聚合缓存不记录来源列表：有列表被禁用时改走逐列表缓存合并，
@@ -118,16 +120,16 @@ func (f *adgFilter) loadCachedDomains(lists []FilterListConfig, cacheBaseName st
 				zap.String("file", cacheBaseName),
 				zap.Int("bytes", len(data)),
 			)
-			return data
+			return data, true
 		}
 	}
 
 	sources := f.readListCaches(lists)
 	if len(sources) == 0 {
-		return nil
+		return nil, false
 	}
 	f.L().Info("per-list caches merged (expiry ignored)", zap.Int("lists", len(sources)))
-	return f.buildDomainData(sources, cacheBaseName)
+	return f.buildDomainData(sources, cacheBaseName), true
 }
 
 // readListCaches returns raw cached list bodies for enabled entries, ignoring expiry.

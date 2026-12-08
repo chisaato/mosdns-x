@@ -39,9 +39,9 @@ func TestLoadCachedDomainsIgnoresExpiry(t *testing.T) {
 
 	f := newTestFilter(t, dir, 3600)
 	lists := []FilterListConfig{{ID: 1, URL: "https://example.invalid/list.txt"}}
-	got := f.loadCachedDomains(lists, "adg_filter_block.domains")
-	if string(got) != "ads.example.com\n" {
-		t.Fatalf("loadCachedDomains() = %q, want cached data", got)
+	got, cached := f.loadCachedDomains(lists, "adg_filter_block.domains")
+	if !cached || string(got) != "ads.example.com\n" {
+		t.Fatalf("loadCachedDomains() = %q, cached=%v, want cached data", got, cached)
 	}
 }
 
@@ -60,7 +60,8 @@ func TestLoadCachedDomainsMergesListCaches(t *testing.T) {
 		{ID: 1, URL: "https://example.invalid/1.txt"},
 		{ID: 2, URL: "https://example.invalid/2.txt"},
 	}
-	got := string(f.loadCachedDomains(lists, "adg_filter_block.domains"))
+	merged, _ := f.loadCachedDomains(lists, "adg_filter_block.domains")
+	got := string(merged)
 	for _, want := range []string{"ads.example.com", "tracker.example.net"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("merged cache %q is missing %q", got, want)
@@ -88,12 +89,54 @@ func TestDisabledListIsSkipped(t *testing.T) {
 		{ID: 1, URL: "https://example.invalid/1.txt"},
 		{ID: 2, URL: "https://example.invalid/2.txt", Enabled: &disabled},
 	}
-	got := string(f.loadCachedDomains(lists, "adg_filter_block.domains"))
+	merged, _ := f.loadCachedDomains(lists, "adg_filter_block.domains")
+	got := string(merged)
 	if strings.Contains(got, "disabled.example.com") {
 		t.Fatalf("disabled list leaked into warm cache: %q", got)
 	}
 	if !strings.Contains(got, "enabled.example.com") {
 		t.Fatalf("enabled list missing from warm cache: %q", got)
+	}
+}
+
+// allow 列表只有 @@ 例外（解析后 0 个域名）时，block 缓存仍然必须立即热身：
+// 就绪与否取决于缓存是否读到，而不是 matcher 的长度。
+func TestAllowListWithOnlyExceptionsDoesNotDeferBlock(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "adg_filter_allow.domains"), []byte("@@||qpic.cn\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "adg_filter_block.domains"), []byte("ads.example.com\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	args := &Args{
+		AllowLists:     []FilterListConfig{{ID: 1, URL: slow.URL}},
+		BlockLists:     []FilterListConfig{{ID: 2, URL: slow.URL}},
+		CacheDir:       dir,
+		UpdateInterval: 3600,
+		StartupTimeout: 5,
+	}
+	bp := coremain.NewBP("test_adg_filter", PluginType, zap.NewNop(), nil)
+	p, err := Init(bp, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := p.(*adgFilter)
+	defer f.Close()
+
+	if _, ok := f.blockMG.Match("ads.example.com"); !ok {
+		t.Fatal("block cache was deferred even though the allow cache existed")
 	}
 }
 

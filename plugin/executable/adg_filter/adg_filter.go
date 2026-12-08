@@ -142,13 +142,18 @@ func Init(bp *coremain.BP, args interface{}) (coremain.Plugin, error) {
 	// 先构造 allow：block 的热身加载要等它就绪，避免重启首屏误杀。
 	allowMG := &domain.MatcherGroup[struct{}]{}
 
+	// allowReady 表示 allow 已从缓存热身过（或根本没有启用的 allow 列表）。
+	// 不能用 matcher 的长度判断：allow 列表常只含 @@ 例外，解析后就是 0 个域名。
+	allowReady := false
 	if len(a.AllowLists) > 0 {
 		f.allowListsDM = domain.NewDynamicMatcher[struct{}](domainTextParser)
 		// 先注入空 matcher：空载时直接放行，也避免 DynamicMatcher 解引用 nil。
 		if uErr := f.allowListsDM.Update(nil); uErr != nil {
 			f.L().Warn("failed to init empty allow matcher", zap.Error(uErr))
 		}
-		if data := f.loadCachedDomains(a.AllowLists, "adg_filter_allow.domains"); len(data) > 0 {
+		data, cached := f.loadCachedDomains(a.AllowLists, "adg_filter_allow.domains")
+		allowReady = cached || len(enabledLists(a.AllowLists)) == 0
+		if len(data) > 0 {
 			if uErr := f.allowListsDM.Update(data); uErr != nil {
 				f.L().Warn("failed to load allow domains", zap.Error(uErr))
 			}
@@ -180,10 +185,10 @@ func Init(bp *coremain.BP, args interface{}) (coremain.Plugin, error) {
 		if uErr := f.blockListsDM.Update(nil); uErr != nil {
 			f.L().Warn("failed to init empty block matcher", zap.Error(uErr))
 		}
-		// allow 列表配置了却还没有任何热身数据时，先不套用 block 缓存，
+		// allow 列表配置了却连缓存都没有时，先不套用 block 缓存，
 		// 等后台刷新把 allow 就绪后再一起启用。
-		if f.allowListsDM == nil || f.allowListsDM.Len() > 0 {
-			if data := f.loadCachedDomains(a.BlockLists, "adg_filter_block.domains"); len(data) > 0 {
+		if f.allowListsDM == nil || allowReady {
+			if data, _ := f.loadCachedDomains(a.BlockLists, "adg_filter_block.domains"); len(data) > 0 {
 				if uErr := f.blockListsDM.Update(data); uErr != nil {
 					f.L().Warn("failed to load block domains", zap.Error(uErr))
 				}

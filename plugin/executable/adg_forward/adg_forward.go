@@ -244,19 +244,7 @@ func (f *adgForward) buildUpstreamGroup(addrs []string) ([]dnsproxy_upstream.Ups
 
 	ups := make([]dnsproxy_upstream.Upstream, 0, len(addrs))
 	for i, addr := range addrs {
-		c := f.args.Upstream[i]
-		opts := &dnsproxy_upstream.Options{
-			Timeout:            f.timeout,
-			InsecureSkipVerify: c.InsecureSkipVerify,
-			Bootstrap:          f.bootstrap,
-		}
-		if c.HTTP3 {
-			opts.HTTPVersions = []dnsproxy_upstream.HTTPVersion{
-				dnsproxy_upstream.HTTPVersion3,
-			}
-		}
-
-		u, err := dnsproxy_upstream.AddressToUpstream(addr, opts)
+		u, err := f.buildOneUpstream(addr, f.args.Upstream[i])
 		if err != nil {
 			// 回滚已创建的上游，避免连接池泄漏。
 			for _, built := range ups {
@@ -267,6 +255,31 @@ func (f *adgForward) buildUpstreamGroup(addrs []string) ([]dnsproxy_upstream.Ups
 		ups = append(ups, u)
 	}
 	return ups, nil
+}
+
+// buildOneUpstream 按配置构建单个 upstream。仅对可能产生 quic.Err0RTTRejected
+// 的协议（DoQ、HTTP/3、sdns）加 selfHealUpstream 包装以在服务端重启后的持续
+// 0-RTT 拒绝中自愈；普通 DoH/DoT/明文不包装，行为不变（详见 self_heal.go）。
+func (f *adgForward) buildOneUpstream(addr string, c UpstreamConfig) (dnsproxy_upstream.Upstream, error) {
+	opts := &dnsproxy_upstream.Options{
+		Timeout:            f.timeout,
+		InsecureSkipVerify: c.InsecureSkipVerify,
+		Bootstrap:          f.bootstrap,
+	}
+	if c.HTTP3 {
+		opts.HTTPVersions = []dnsproxy_upstream.HTTPVersion{
+			dnsproxy_upstream.HTTPVersion3,
+		}
+	}
+
+	u, err := dnsproxy_upstream.AddressToUpstream(addr, opts)
+	if err != nil {
+		return nil, err
+	}
+	if !can0RTT(addr, c) {
+		return u, nil
+	}
+	return newSelfHealUpstream(u, buildSelfHealRebuild(addr, opts), f.L()), nil
 }
 
 // Exec 根据 mode 选择查询策略。
@@ -300,7 +313,7 @@ func (f *adgForward) Exec(ctx context.Context, qCtx *query_context.Context, next
 	case ModeFastestAddr:
 		r, err = f.execFastestAddr(q, upstreams)
 	default: // ModeLoadBalance
-		r, err = f.execLoadBalance(q, upstreams)
+		r, err = f.execLoadBalance(ctx, q, upstreams)
 	}
 
 	if err != nil {
@@ -343,50 +356,92 @@ func (f *adgForward) execFastestAddr(q *dns.Msg, upstreams []dnsproxy_upstream.U
 	return r, nil
 }
 
+// minRetryWindow 剩余时间预算低于该值时不再发起下一次重试，保证整条查询链
+// 的总耗时上界约为「预算 + 单次上游超时」。
+const minRetryWindow = 300 * time.Millisecond
+
 // execLoadBalance 基于 RTT 加权随机选择一个 upstream 查询。
-func (f *adgForward) execLoadBalance(q *dns.Msg, upstreams []dnsproxy_upstream.Upstream) (*dns.Msg, error) {
-	if len(upstreams) == 1 {
-		addr := upstreams[0].Address()
+//
+// 与旧实现的区别：选中 upstream 传输失败（含 DoQ 0-RTT 被拒绝）不再直接快
+// 失败，而是在剩余时间预算内换下一个 upstream（加权随机、无放回）继续尝试；
+// 失败样本以超时时长为下限记账，避免「失败得越快权重越高」的倒挂。正常应答
+// （包括 NODATA/NXDOMAIN 等任意 rcode）不算失败，不触发重试。
+//
+// 取消与预算只在两次尝试之间检查：dnsproxy Upstream.Exchange 不带 context，
+// 单次交换一旦发出无法取消，因此单次尝试可能超出剩余预算，总耗时上界为
+// 「预算 + 单次上游超时」。
+func (f *adgForward) execLoadBalance(ctx context.Context, q *dns.Msg, upstreams []dnsproxy_upstream.Upstream) (*dns.Msg, error) {
+	// 加权随机、无放回的尝试顺序。
+	order := f.weightedOrder(upstreams)
+	deadline := time.Now().Add(f.timeout)
+
+	var lastErr error
+	for i, idx := range order {
+		// 第一次尝试总是执行；之后的重试要求 ctx 未取消且剩余预算还值得一次尝试。
+		if i > 0 && (ctx.Err() != nil || time.Now().Add(minRetryWindow).After(deadline)) {
+			break
+		}
+		u := upstreams[idx]
+		addr := u.Address()
 		start := time.Now()
-		r, err := upstreams[0].Exchange(q)
+		r, err := u.Exchange(q)
 		elapsed := time.Since(start)
-		if err != nil {
-			f.L().Warn("adg_forward: upstream error",
+
+		if err == nil {
+			f.updateRTT(addr, elapsed)
+			f.L().Info("adg_forward: forwarded",
 				zap.String("upstream", addr),
 				zap.Duration("rtt", elapsed),
-				zap.Error(err),
 			)
-			return nil, err
+			return r, nil
 		}
-		f.L().Info("adg_forward: forwarded",
+
+		// 传输层失败：以超时时长为下限记罚样本，该上游的权重随失败下沉。
+		f.updateRTT(addr, maxDuration(elapsed, f.timeout))
+		lastErr = err
+		f.L().Warn("adg_forward: upstream error",
 			zap.String("upstream", addr),
 			zap.Duration("rtt", elapsed),
+			zap.Int("attempt", i+1),
+			zap.Error(err),
 		)
-		return r, nil
 	}
+	if lastErr == nil {
+		lastErr = errors.New("adg_forward: no upstream available")
+	}
+	return nil, lastErr
+}
 
-	// 加权随机选择
+// weightedOrder 返回按 RTT 权重（1/平均 RTT，无数据时为 1）加权随机、无放回
+// 排列的 upstream 下标。
+func (f *adgForward) weightedOrder(upstreams []dnsproxy_upstream.Upstream) []int {
 	weights := make([]float64, len(upstreams))
 	f.rttLock.Lock()
 	for i := range upstreams {
-		addr := upstreams[i].Address()
-		stats := f.rttStatsMap[addr]
-		if stats == nil {
-			weights[i] = 1
-		} else {
+		if stats := f.rttStatsMap[upstreams[i].Address()]; stats != nil {
 			weights[i] = stats.weight()
+		} else {
+			weights[i] = 1
 		}
 	}
 	f.rttLock.Unlock()
 
-	idx := weightedSelect(weights)
-	start := time.Now()
-	r, err := upstreams[idx].Exchange(q)
+	order := make([]int, 0, len(upstreams))
+	rest := make([]int, len(upstreams))
+	for i := range rest {
+		rest[i] = i
+	}
+	for n := len(rest); n > 0; n-- {
+		idx := weightedSelect(weights[:n])
+		order = append(order, rest[idx])
+		rest[idx] = rest[n-1]
+		weights[idx] = weights[n-1]
+	}
+	return order
+}
 
-	// 更新 RTT 统计
-	elapsed := time.Since(start)
-	addr := upstreams[idx].Address()
-
+// updateRTT 记录一次 RTT 样本（成功为真实 RTT，失败为罚样本）。
+func (f *adgForward) updateRTT(addr string, d time.Duration) {
 	f.rttLock.Lock()
 	stats, ok := f.rttStatsMap[addr]
 	if !ok {
@@ -394,22 +449,14 @@ func (f *adgForward) execLoadBalance(q *dns.Msg, upstreams []dnsproxy_upstream.U
 		f.rttStatsMap[addr] = stats
 	}
 	f.rttLock.Unlock()
-	stats.update(elapsed)
+	stats.update(d)
+}
 
-	if err != nil {
-		f.L().Warn("adg_forward: upstream error",
-			zap.String("upstream", addr),
-			zap.Duration("rtt", elapsed),
-			zap.Error(err),
-		)
-		return nil, err
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
 	}
-
-	f.L().Info("adg_forward: forwarded",
-		zap.String("upstream", addr),
-		zap.Duration("rtt", elapsed),
-	)
-	return r, nil
+	return b
 }
 
 // weightedSelect 根据权重切片随机选择一个下标。

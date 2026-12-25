@@ -28,6 +28,7 @@ import (
 	"github.com/miekg/dns"
 
 	dnsproxy_upstream "github.com/AdguardTeam/dnsproxy/upstream"
+	"github.com/pmkol/mosdns-x/coremain"
 	"github.com/pmkol/mosdns-x/pkg/concurrent_lru"
 )
 
@@ -132,6 +133,7 @@ func TestBuildVariantAddrInvalid(t *testing.T) {
 func newTestForward(t *testing.T, cacheSize int) *adgForward {
 	t.Helper()
 	f := &adgForward{
+		BP: coremain.NewBP("test", PluginType, nil, nil),
 		args: &Args{
 			Upstream: []UpstreamConfig{
 				{Addr: "https://127.0.0.1:9/dns-query"},
